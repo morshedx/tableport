@@ -1,0 +1,77 @@
+# Saves the repository's traffic data every day.
+#
+# GitHub keeps traffic data (views, clones, referrers, popular pages) for 14 days only.
+# This workflow adds each day to CSV files on the "traffic" branch, so the history stays.
+#
+# Setup (once): add a repository secret TRAFFIC_TOKEN. Use a fine-grained personal
+# access token with access to this repository only and the permission
+# "Administration: Read-only". The built-in GITHUB_TOKEN cannot read traffic data.
+
+name: Traffic
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: traffic
+  cancel-in-progress: false
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Check the token
+        env:
+          TRAFFIC_TOKEN: ${{ secrets.TRAFFIC_TOKEN }}
+        run: |
+          if [ -z "$TRAFFIC_TOKEN" ]; then
+            echo "The secret TRAFFIC_TOKEN is missing. See the setup note at the top of traffic.yml." >&2
+            exit 1
+          fi
+
+      - name: Read the traffic data
+        env:
+          GH_TOKEN: ${{ secrets.TRAFFIC_TOKEN }}
+        run: |
+          api="$RUNNER_TEMP/api"
+          mkdir -p "$api"
+          base="repos/${GITHUB_REPOSITORY}/traffic"
+          gh api "$base/views?per=day" > "$api/views.json"
+          gh api "$base/clones?per=day" > "$api/clones.json"
+          gh api "$base/popular/referrers" > "$api/referrers.json"
+          gh api "$base/popular/paths" > "$api/paths.json"
+
+      - name: Open the traffic branch
+        run: |
+          data="$RUNNER_TEMP/data"
+          if git ls-remote --exit-code --heads origin traffic > /dev/null; then
+            git fetch --depth=1 origin traffic:traffic
+            git worktree add "$data" traffic
+          else
+            git worktree add --orphan -b traffic "$data"
+          fi
+
+      - name: Merge the new data
+        run: python3 scripts/archive-traffic.py "$RUNNER_TEMP/api" "$RUNNER_TEMP/data" "$(date -u +%F)"
+
+      - name: Save
+        working-directory: ${{ runner.temp }}/data
+        run: |
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No new data."
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -q -m "Traffic data for $(date -u +%F)"
+          git push origin traffic
